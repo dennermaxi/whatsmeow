@@ -43,7 +43,8 @@ type ReqCreateGroup struct {
 	types.GroupAnnounce
 	types.GroupLocked
 	types.GroupMembershipApprovalMode
-	MemberAddMode types.GroupMemberAddMode
+	MemberAddMode               types.GroupMemberAddMode
+	MemberShareGroupHistoryMode types.GroupMemberShareGroupHistoryMode
 	// Set IsParent to true to create a community instead of a normal group.
 	// When creating a community, the linked announcement group will be created automatically by the server.
 	types.GroupParent
@@ -55,12 +56,17 @@ type ReqCreateGroup struct {
 //
 // See ReqCreateGroup for parameters.
 func (cli *Client) CreateGroup(ctx context.Context, req ReqCreateGroup) (*types.GroupInfo, error) {
-	participantNodes := make([]waBinary.Node, len(req.Participants), len(req.Participants)+1)
-	// TODO member_share_group_history_mode
+	participantNodes := make([]waBinary.Node, len(req.Participants), len(req.Participants)+2)
 	participantNodes = append(participantNodes, waBinary.Node{
 		Tag:     "member_add_mode",
 		Content: string(cmp.Or(req.MemberAddMode, types.GroupMemberAddModeAllMember)),
 	})
+	if !req.IsParent {
+		participantNodes = append(participantNodes, waBinary.Node{
+			Tag:     "member_share_group_history_mode",
+			Content: string(cmp.Or(req.MemberShareGroupHistoryMode, types.GroupMemberShareGroupHistoryModeAllMember)),
+		})
+	}
 	for i, participant := range req.Participants {
 		participant = participant.ToNonAD()
 		var participantPN types.JID
@@ -795,7 +801,8 @@ func (cli *Client) parseGroupNode(groupNode *waBinary.Node) (*types.GroupInfo, e
 		case "incognito":
 			group.IsIncognito = true
 		case "membership_approval_mode":
-			group.IsJoinApprovalRequired = true
+			groupJoin := child.GetChildByTag("group_join")
+			group.IsJoinApprovalRequired = groupJoin.AttrGetter().OptionalString("state") != "off"
 		case "suspended":
 			group.Suspended = true
 		default:
@@ -996,8 +1003,9 @@ func (cli *Client) parseGroupChange(node *waBinary.Node) (*events.GroupInfo, []s
 				return nil, nil, fmt.Errorf("failed to parse group unlink node in group change: %w", err)
 			}
 		case "membership_approval_mode":
+			groupJoin := child.GetChildByTag("group_join")
 			evt.MembershipApprovalMode = &types.GroupMembershipApprovalMode{
-				IsJoinApprovalRequired: true,
+				IsJoinApprovalRequired: groupJoin.AttrGetter().OptionalString("state") != "off",
 			}
 		case "suspended":
 			evt.Suspended = true
@@ -1020,30 +1028,51 @@ func (cli *Client) updateGroupParticipantCache(evt *events.GroupInfo) {
 	}
 	cli.groupCacheLock.Lock()
 	defer cli.groupCacheLock.Unlock()
-	cached, ok := cli.groupCache[evt.JID]
+	origCache, ok := cli.groupCache[evt.JID]
 	if !ok {
 		return
+	}
+	cached := *origCache
+	membersCloned := false
+	modifyMembers := func() {
+		if !membersCloned {
+			membersCloned = true
+			cached.Members = slices.Clone(cached.Members)
+		}
+	}
+	adminsCloned := false
+	modifyAdmins := func() {
+		if !adminsCloned {
+			adminsCloned = true
+			cached.Admins = slices.Clone(cached.Admins)
+		}
 	}
 	if evt.Announce != nil {
 		cached.ReadOnly = evt.Announce.IsAnnounce
 	}
 	for _, jid := range evt.Join {
+		modifyMembers()
 		if !slices.Contains(cached.Members, jid) {
 			cached.Members = append(cached.Members, jid)
 		}
 	}
 	for _, jid := range evt.Leave {
+		modifyMembers()
+		modifyAdmins()
 		cached.Members = exslices.FastDeleteItem(cached.Members, jid)
 		cached.Admins = exslices.FastDeleteItem(cached.Admins, jid)
 	}
 	for _, jid := range evt.Promote {
 		if !slices.Contains(cached.Admins, jid) {
+			modifyAdmins()
 			cached.Admins = append(cached.Admins, jid)
 		}
 	}
 	for _, jid := range evt.Demote {
+		modifyAdmins()
 		cached.Admins = exslices.FastDeleteItem(cached.Admins, jid)
 	}
+	cli.groupCache[evt.JID] = &cached
 }
 
 func (cli *Client) parseGroupNotification(node *waBinary.Node) (any, []store.LIDMapping, []store.RedactedPhoneEntry, error) {
